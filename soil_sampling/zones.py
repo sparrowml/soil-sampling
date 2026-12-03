@@ -6,7 +6,7 @@ import utm
 from scipy.sparse import coo_matrix
 from scipy.sparse.csgraph import connected_components
 from scipy.spatial import cKDTree
-from shapely.geometry import Point, LineString, box
+from shapely.geometry import Point, LineString, MultiPoint, box
 from shapely.ops import unary_union
 from shapely.prepared import prep
 
@@ -14,6 +14,33 @@ from .clustering import polygon_parts, exterior_parts
 
 GRID_METERS = 5
 MAX_GRID_CELLS = 100000
+MIN_INPUT_COVERAGE = .5
+
+
+def measurement_coverage(field, zone, letter, point_data):
+    """Check each measurement's usable footprint before nearest-neighbor filling."""
+    coordinates = point_data[['lat', 'lon']].to_numpy(dtype=float)
+    if not np.isfinite(coordinates).all():
+        raise ValueError('Point data coordinates must be finite latitude and longitude values. Remove rows with missing coordinates.')
+    if not ((coordinates[:, 0] >= -80) & (coordinates[:, 0] <= 84)).all() or not ((coordinates[:, 1] >= -180) & (coordinates[:, 1] <= 180)).all():
+        raise ValueError('Point data coordinates must use WGS84 decimal degrees: latitude -80 to 84 and longitude -180 to 180.')
+    x, y, _, __ = utm.from_latlon(coordinates[:, 0], coordinates[:, 1], zone, letter)
+    sites = np.column_stack([x, y])
+    coverage = {}
+    for name in point_data.columns:
+        if name in ('lat', 'lon'):
+            continue
+        valid = np.isfinite(point_data[name].to_numpy(dtype=float))
+        footprint = MultiPoint(sites[valid]).convex_hull
+        if footprint.area <= 0:
+            raise ValueError(f'Measurement {name} needs at least 3 usable, non-collinear point locations to check area coverage. Upload data covering the selected area.')
+        fraction = min(1., field.intersection(footprint).area / field.area)
+        coverage[name] = float(fraction)
+        # Allow only numerical projection noise at the exact 50% boundary.
+        if fraction + 1e-6 < MIN_INPUT_COVERAGE:
+            percent = min(round(fraction * 100, 2), 49.99)
+            raise ValueError(f'The uploaded point data for {name} covers only {percent:.2f}% of the selected area; at least 50% is required. Select the matching area boundary or upload data for this area.')
+    return sites, coverage
 
 
 def standardize(values):
@@ -196,6 +223,7 @@ def cluster_zones(field, zone, letter, include_elevation, point_data, config=Non
     config = config or {}
     smooth = config.get('smoothingCells', 3)
     min_patch = config.get('minPatchAreaM2', 5000.)
+    sites, input_coverage = measurement_coverage(field, zone, letter, point_data) if point_data is not None else (None, {})
     xmin, ymin, xmax, ymax = field.bounds
     nx, ny = np.ceil(np.array([xmax - xmin, ymax - ymin]) / GRID_METERS).astype(int)
     if nx * ny > MAX_GRID_CELLS or nx * ny == 0:
@@ -213,10 +241,9 @@ def cluster_zones(field, zone, letter, include_elevation, point_data, config=Non
         columns.append(np.asarray(py3dep.elevation_bycoords(np.column_stack([lon, lat])), dtype=float))
         names.append('fetched_elevation')
     if point_data is not None:
-        x, y, _, __ = utm.from_latlon(point_data.lat.values, point_data.lon.values, zone, letter)
         # A deterministic coordinate ordering makes equal-distance ties stable.
-        order = np.lexsort((y, x))
-        sites = np.column_stack([x, y])[order]
+        order = np.lexsort((sites[:, 1], sites[:, 0]))
+        sites = sites[order]
         for name in point_data.columns:
             if name not in ('lat', 'lon'):
                 measurements = point_data[name].to_numpy(dtype=float)[order]
@@ -244,6 +271,9 @@ def cluster_zones(field, zone, letter, include_elevation, point_data, config=Non
     if not zones or any(not p.is_valid for p in zones) or union.symmetric_difference(field).area > tolerance or abs(sum(p.area for p in zones) - union.area) > tolerance:
         raise ValueError('Unable to construct a valid complete partition of this area.')
     diagnostics.update({'algorithm': 'fixed-three-standardized-spatial-v1', 'features': names,
+                        'input_coverage': {'method': 'per-measurement-convex-hull',
+                                           'minimum_required_fraction': MIN_INPUT_COVERAGE,
+                                           'measurement_fractions': input_coverage},
                         'grid_m': GRID_METERS, 'grid_cells': int(inside.sum()), 'smoothing_cells': smooth,
                         'min_patch_area_m2': minimum_area, 'min_patch_area_requested_m2': min_patch,
                         'patch_area_cap_fraction': .01, 'components': len(zones),

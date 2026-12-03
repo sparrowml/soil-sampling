@@ -9,7 +9,7 @@ import utm
 from shapely.geometry import Polygon, MultiPolygon, Point, box, mapping, shape
 from shapely.ops import transform, unary_union
 
-from soil_sampling.zones import cluster_zones, sample_zones, smooth_inside, classify, standardize
+from soil_sampling.zones import cluster_zones, sample_zones, smooth_inside, classify, standardize, measurement_coverage
 from soil_sampling.clustering import exterior_parts
 from soil_sampling.csv_upload import read_csv, resolve_elevation
 import importlib
@@ -166,3 +166,79 @@ def test_legacy_shapefile_missing_measurement_sites():
     data.iloc[0,data.columns.get_loc('ECD')]=np.nan
     zones,_,_=cluster_zones(box(X,Y,X+600,Y+600),ZONE,LETTER,False,data)
     assert zones
+
+
+def footprint_observations(footprint):
+    points = np.asarray(footprint.exterior.coords)[:-1]
+    lat, lon = utm.to_latlon(points[:, 0], points[:, 1], ZONE, LETTER)
+    return pd.DataFrame({'lat': lat, 'lon': lon, 'yield': np.arange(len(points), dtype=float)})
+
+
+@pytest.mark.parametrize('width,accepted', [(0, False), (49.99, False), (50, True), (75, True), (100, True)])
+def test_uploaded_coverage_threshold_before_elevation(monkeypatch, width, accepted):
+    field = box(X, Y, X+100, Y+100)
+    footprint = box(X+200, Y, X+300, Y+100) if width == 0 else box(X, Y, X+width, Y+100)
+    data = footprint_observations(footprint)
+    if accepted:
+        _, coverage = measurement_coverage(field, ZONE, LETTER, data)
+        assert coverage['yield'] == pytest.approx(width / 100, abs=1e-6)
+    else:
+        monkeypatch.setattr('soil_sampling.clustering.py3dep.elevation_bycoords',
+                            lambda *args: pytest.fail('Invalid overlap must fail before elevation lookup'))
+        with pytest.raises(ValueError, match='at least 50%.*matching area boundary'):
+            cluster_zones(field, ZONE, LETTER, True, data)
+
+
+def test_coverage_uses_aoi_area_including_multipart_and_excluding_holes():
+    field = MultiPolygon([box(X,Y,X+100,Y+100).difference(box(X+25,Y+25,X+75,Y+75)),
+                          box(X+200,Y,X+250,Y+100)])
+    data = footprint_observations(box(X-1,Y-1,X+101,Y+101))
+    _, coverage = measurement_coverage(field, ZONE, LETTER, data)
+    assert coverage['yield'] == pytest.approx(7500/12500, abs=1e-6)
+
+
+def test_each_measurement_requires_usable_footprint():
+    field = box(X,Y,X+100,Y+100)
+    data = pd.concat([footprint_observations(field), footprint_observations(box(X,Y,X+20,Y+100))], ignore_index=True)
+    data['second'] = np.nan
+    data.loc[4:, 'second'] = np.arange(4.)
+    with pytest.raises(ValueError, match='second covers only 20.00%'):
+        measurement_coverage(field, ZONE, LETTER, data)
+
+
+@pytest.mark.parametrize('invalid', ['collinear', 'identical', 'missing_coordinates', 'missing_values'])
+def test_degenerate_or_invalid_point_footprints(invalid):
+    data = footprint_observations(box(X,Y,X+100,Y+100))
+    if invalid == 'collinear':
+        data['lon'] = data.lon.iloc[0]
+    elif invalid == 'identical':
+        data['lon'] = data.lon.iloc[0]
+        data['lat'] = data.lat.iloc[0]
+    elif invalid == 'missing_coordinates':
+        data.loc[0, 'lat'] = np.nan
+    else:
+        data['yield'] = np.nan
+    with pytest.raises(ValueError, match='non-collinear|finite latitude|at least 50%'):
+        measurement_coverage(box(X,Y,X+100,Y+100), ZONE, LETTER, data)
+
+
+def test_api_rejects_mismatched_csv_and_shapefile_before_elevation(monkeypatch):
+    data = footprint_observations(box(X+200,Y,X+300,Y+100))
+    options = {'polygonGeoJson': mapping(geographic(box(X,Y,X+100,Y+100))),
+               'includeElevation': True, 'nPoints': 6}
+    monkeypatch.setattr('soil_sampling.clustering.py3dep.elevation_bycoords',
+                        lambda *args: pytest.fail('No elevation lookup for mismatched fields'))
+    client = api.app.test_client()
+    response = client.post('/clustering', data={'options': json.dumps(options),
+        'pointDataCsv': (io.BytesIO(data.to_csv(index=False).encode()), 'wrong-field.csv')})
+    assert response.status_code == 400 and '0.00%' in response.text
+    monkeypatch.setattr(api, 'download_shapefile', lambda url: data)
+    response = client.post('/clustering', json={**options, 'pointDataShapefile': 'https://example.test/data.zip'})
+    assert response.status_code == 400 and 'at least 50%' in response.text
+
+
+def test_elevation_only_has_no_uploaded_coverage_requirement(monkeypatch):
+    monkeypatch.setattr('soil_sampling.clustering.py3dep.elevation_bycoords',
+                        lambda points: np.arange(len(points), dtype=float))
+    zones, _, report = cluster_zones(box(X,Y,X+100,Y+100), ZONE, LETTER, True, None)
+    assert zones and report['input_coverage']['measurement_fractions'] == {}

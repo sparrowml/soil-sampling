@@ -440,6 +440,19 @@ usable rows with distinct locations and clustering value combinations must remai
 Missing `lat`/`lon` headers and invalid coordinates return actionable 400 messages;
 coordinates must be decimal degrees, not projected eastings/northings.
 
+Uploaded point data must cover at least 50% of the AOI for each measurement.
+Coverage is the AOI area intersecting the convex hull of that measurement's
+finite observations, divided by the AOI area, measured in projected square
+meters. AOI holes are excluded and all parts of a MultiPolygon are counted.
+This estimates the data footprint and can overestimate coverage for sparse or
+irregular observations. It is not the percentage of CSV rows inside the AOI.
+CSV rows skipped for missing values do not contribute to the footprint.
+Disjoint, insufficiently overlapping, and collinear data return an actionable
+400 error before elevation lookup or interpolation. Exactly 50% is accepted
+with a small tolerance for coordinate conversion. Elevation-only requests do
+not require an uploaded-data footprint. Response diagnostics include
+`input_coverage.measurement_fractions` and the required fraction of `0.5`.
+
 ### Staging spatial cleanup (PR preview only)
 
 The test endpoint uses nearest-neighbor measurements on a 5 m grid, a local
